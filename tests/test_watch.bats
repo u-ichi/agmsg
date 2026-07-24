@@ -141,8 +141,9 @@ _wait_for_message_read() {
 
   # Live message after attach is delivered; pre-existing history is not replayed.
   grep -q "M-live" "$TEST_SKILL_DIR/fresh.log"
-  ! grep -q "M0-history" "$TEST_SKILL_DIR/fresh.log"
-  # Starting a fresh watcher must not mark skipped history as read.
+  if grep -q "M0-history" "$TEST_SKILL_DIR/fresh.log"; then
+    false
+  fi
   [ -z "$(_message_read_at "$history_id")" ]
 }
 
@@ -173,7 +174,6 @@ _wait_for_message_read() {
 
   kill "$w" 2>/dev/null || true
   wait "$w" 2>/dev/null || true
-
   [ -n "$(_message_read_at "$delivered_id")" ]
 }
 
@@ -268,17 +268,18 @@ _wait_for_message_read() {
   [ -n "$(_message_read_at "$undelivered_id")" ]
 }
 
-@test "watch: DB read_at update failure exits nonzero and does not advance the watermark" {
+@test "watch: DB read_at update failure is visible, exits nonzero, and does not advance the watermark" {
   skip_on_windows "watcher background launch under Git Bash (#182)"
   local sid="sess-read-at-db-failure"
   local iid="$(_iid "$sid")"
   local wm="$TEST_SKILL_DIR/run/watch.$iid.watermark"
   local pf="$TEST_SKILL_DIR/run/watch.$iid.pid"
   local out="$TEST_SKILL_DIR/read-at-db-failure.log"
+  local err="$TEST_SKILL_DIR/read-at-db-failure.err"
   local db="$TEST_SKILL_DIR/db/messages.db"
 
   AGMSG_WATCH_INTERVAL=1 bash "$SCRIPTS/watch.sh" "$sid" "$PROJ" claude-code \
-    >"$out" 2>/dev/null 3>&- &
+    >"$out" 2>"$err" 3>&- &
   local w=$!
   _wait_for_file "$wm"
   local initial="$(cat "$wm")"
@@ -304,6 +305,7 @@ _wait_for_message_read() {
   wait "$w" || rc=$?
 
   [ "$rc" -ne 0 ]
+  grep -q "ERROR: cannot mark message $failed_id as read" "$out"
   [ "$(cat "$wm")" = "$initial" ]
   [ -z "$(_message_read_at "$failed_id")" ]
 
@@ -573,4 +575,34 @@ _wait_pidfile() {
   kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true
   [ "$started" -eq 1 ]
   ! grep -q "Usage: watch.sh" "$out"
+}
+
+@test "watch: active claim is an ordering barrier and release does not lose the row" {
+  skip_on_windows "watcher background launch under Git Bash (#182)"
+  local sid="sess-bridge-claim" out="$TEST_SKILL_DIR/bridge-claim.log"
+  AGMSG_WATCH_INTERVAL=1 bash "$SCRIPTS/watch.sh" "$sid" "$PROJ" claude-code alice \
+    >"$out" 2>/dev/null 3>&- &
+  local watcher=$!
+  local wm="$TEST_SKILL_DIR/run/watch.$(_iid "$sid").watermark"
+  _wait_for_file "$wm"
+
+  bash "$SCRIPTS/send.sh" team bob alice "bridge-claimed" --force >/dev/null
+  # Claim after the watcher is armed and before its next poll. The watcher
+  # must leave an active bridge dispatch claim for the sender to consume.
+  source "$SCRIPTS/lib/claims.sh"
+  local owner="bridge-test-$$"
+  local claimed
+  claimed="$(agmsg_claim_next team alice "$owner" 30)"
+  [ "$(printf '%s' "$claimed" | cut -d $'\x1f' -f3)" = "6272696467652D636C61696D6564" ]
+  bash "$SCRIPTS/send.sh" team bob alice "monitor-visible" --force >/dev/null
+  sleep 2
+  ! grep -q "bridge-claimed" "$out"
+  ! grep -q "monitor-visible" "$out"
+
+  agmsg_release_claim "$(printf '%s' "$claimed" | cut -d $'\x1f' -f1)" "$owner" >/dev/null
+  sleep 2
+  grep -q "bridge-claimed" "$out"
+  grep -q "monitor-visible" "$out"
+  kill "$watcher" 2>/dev/null || true
+  wait "$watcher" 2>/dev/null || true
 }

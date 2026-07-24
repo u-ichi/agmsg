@@ -32,6 +32,13 @@ setup_test_env() {
   # export is scoped to the test and needs no restore. See #41.
   export HOME="$TEST_SKILL_DIR/home"
   mkdir -p "$HOME"
+
+  # Recovery-enabled runtime readers fail closed without an explicit boundary.
+  # Ordinary upstream tests use zero so their fixtures retain the original
+  # all-positive-id behavior; boundary-specific tests override this file.
+  export AGMSG_RESTORE_BOUNDARY_FILE="$TEST_SKILL_DIR/restore-min-message-id"
+  export AGMSG_MAINTENANCE_GATE_FILE="$TEST_SKILL_DIR/maintenance.lock"
+  printf '0\n' > "$AGMSG_RESTORE_BOUNDARY_FILE"
 }
 
 teardown_test_env() {

@@ -50,6 +50,7 @@ case "$INTERVAL" in ''|*[!0-9]*) echo "watch-once: --interval must be a whole nu
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SKILL_DIR="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
 source "$SCRIPT_DIR/../../../lib/storage.sh"
+source "$SCRIPT_DIR/../../../lib/restore-boundary.sh"
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/../../../lib/actas-lock.sh"
 # shellcheck disable=SC1091
@@ -82,11 +83,17 @@ WHERE_PAIRS="$(agmsg_subscription_where "$PAIRS")"
 deadline=$(( $(date +%s) + TIMEOUT ))
 
 while true; do
+  # Recovery controls can change while this one-shot watcher is sleeping.
+  # Check both immediately before every DB poll so maintenance fails closed
+  # and a raised restore boundary is used by the next pending-message query.
+  agmsg_restore_maintenance_gate || exit 1
+  BOUNDARY_SQL="$(agmsg_restore_sql_predicate id)" || exit 1
+
   if [ -f "$DB" ]; then
     row="$(agmsg_sqlite -separator $'\t' "$DB" "
       SELECT COUNT(*), COALESCE(MAX(id), 0)
       FROM messages
-      WHERE read_at IS NULL AND ($WHERE_PAIRS);
+      WHERE read_at IS NULL AND $BOUNDARY_SQL AND ($WHERE_PAIRS);
     " 2>/dev/null || true)"
     count="${row%%$'\t'*}"
     max_id="${row#*$'\t'}"

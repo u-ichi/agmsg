@@ -45,6 +45,7 @@ ACTIVE_NAME="${4:-}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SKILL_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/lib/storage.sh"
+source "$SCRIPT_DIR/lib/restore-boundary.sh"
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/actas-lock.sh"
 # shellcheck disable=SC1091
@@ -93,6 +94,11 @@ PROJECT_PATH="$(agmsg_resolve_project "$PROJECT_PATH" "$AGENT_TYPE")"
 SESSION_ID="$(agmsg_normalize_instance_id "$SESSION_ID" "$AGENT_TYPE")"
 
 DB="$(agmsg_db_path)"
+# Preserve the established startup contract: a watcher launched while recovery
+# controls are closed exits quietly. Long-lived watchers re-check the same
+# controls before every later poll below.
+agmsg_restore_maintenance_gate || exit 0
+BOUNDARY_MIN_ID="$(agmsg_restore_min_id)" || exit 0
 RUN_DIR="$SKILL_DIR/run"
 PIDFILE="$RUN_DIR/watch.$SESSION_ID.pid"
 
@@ -236,12 +242,15 @@ fi
 sql_escape() { printf '%s' "$1" | sed "s/'/''/g"; }
 
 WHERE_PAIRS=""
+WHERE_CLAIM_PAIRS=""
 while IFS=$'\t' read -r team agent; do
   [ -z "$team" ] && continue
   t_esc=$(sql_escape "$team")
   a_esc=$(sql_escape "$agent")
   pair="(team='$t_esc' AND to_agent='$a_esc')"
   WHERE_PAIRS="${WHERE_PAIRS:+$WHERE_PAIRS OR }$pair"
+  claim_pair="(claimed.team='$t_esc' AND claimed.to_agent='$a_esc')"
+  WHERE_CLAIM_PAIRS="${WHERE_CLAIM_PAIRS:+$WHERE_CLAIM_PAIRS OR }$claim_pair"
 done <<< "$PAIRS"
 
 # Determine the starting watermark.
@@ -266,14 +275,6 @@ LAST=""
 if [ -f "$WATERMARK_FILE" ]; then
   LAST="$(cat "$WATERMARK_FILE" 2>/dev/null || true)"
   case "$LAST" in ''|*[!0-9]*) LAST="" ;; esac
-fi
-if [ -z "$LAST" ]; then
-  LAST=0
-  if [ -f "$DB" ]; then
-    LAST="$(agmsg_sqlite "$DB" "SELECT COALESCE(MAX(id), 0) FROM messages WHERE $WHERE_PAIRS;" 2>/dev/null || echo 0)"
-  fi
-  case "$LAST" in ''|*[!0-9]*) LAST=0 ;; esac
-  persist_watermark
 fi
 
 # DB-open healthcheck (#197). The main loop guards every query with
@@ -309,6 +310,14 @@ if [ -n "$ACTIVE_NAME" ]; then
   done <<< "$PAIRS"
 fi
 
+# Sleep in the background so signal traps fire immediately. This helper is
+# also used by fail-closed polls while maintenance is active or the recovery
+# boundary is unavailable.
+watch_poll_sleep() {
+  sleep "$INTERVAL" &
+  wait $! 2>/dev/null || true
+}
+
 while true; do
   # Liveness guard (#67): exit promptly once the originating agent session is
   # gone. A plain pipe gives no portable way to notice a *downstream* consumer
@@ -322,12 +331,56 @@ while true; do
   if agmsg_instance_is_composite "$SESSION_ID" && ! agmsg_instance_alive "$SESSION_ID"; then
     exit 0
   fi
+
+  # Recovery controls are mutable runtime state. Re-read them immediately
+  # before every DB poll so a watcher that was already running cannot emit or
+  # advance its watermark after maintenance begins, and a raised boundary
+  # takes effect without restarting the watcher. Missing/invalid boundary is
+  # also fail-closed: wait for the next poll without touching the watermark.
+  if ! agmsg_restore_maintenance_gate; then
+    watch_poll_sleep
+    continue
+  fi
+  if ! BOUNDARY_MIN_ID="$(agmsg_restore_min_id)"; then
+    watch_poll_sleep
+    continue
+  fi
+
+  if [ -n "$LAST" ] && [ "$LAST" -lt "$BOUNDARY_MIN_ID" ]; then
+    LAST="$BOUNDARY_MIN_ID"
+    persist_watermark
+  fi
+  if [ -z "$LAST" ]; then
+    LAST="$BOUNDARY_MIN_ID"
+    if [ -f "$DB" ]; then
+      LAST="$(agmsg_sqlite "$DB" "SELECT COALESCE(MAX(id), $BOUNDARY_MIN_ID) FROM messages WHERE id > $BOUNDARY_MIN_ID AND ($WHERE_PAIRS);" 2>/dev/null || echo "$BOUNDARY_MIN_ID")"
+    fi
+    case "$LAST" in ''|*[!0-9]*) LAST="$BOUNDARY_MIN_ID" ;; esac
+    persist_watermark
+  fi
+
   if [ -f "$DB" ]; then
     ROWS="$(agmsg_sqlite -separator $'\x1f' "$DB" "
       SELECT id, created_at, team, from_agent, to_agent,
              replace(replace(body, char(13), ''), char(10), '\\n')
       FROM messages
-      WHERE id > $LAST AND ($WHERE_PAIRS)
+      WHERE id > $LAST AND id > $BOUNDARY_MIN_ID AND ($WHERE_PAIRS)
+        -- An active claim is an ordering barrier, not just a row exclusion.
+        -- If watch streamed a later id and advanced LAST past a claimed row,
+        -- releasing that claim would strand the lower id behind the watermark.
+        -- Stall this subscription at its first active claim; after ack the
+        -- later rows flow, and after release the claimed row flows first.
+        AND NOT EXISTS (
+          SELECT 1
+            FROM claims AS barrier
+            JOIN messages AS claimed ON claimed.id=barrier.message_id
+           WHERE barrier.expires_at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             AND claimed.read_at IS NULL
+             AND claimed.id > $BOUNDARY_MIN_ID
+             AND claimed.id > $LAST
+             AND claimed.id <= messages.id
+             AND ($WHERE_CLAIM_PAIRS)
+        )
       ORDER BY id;
     " 2>/dev/null || true)"
 
@@ -367,12 +420,14 @@ while true; do
         # exactly this row only after stdout accepted the line, and before the
         # watermark advances. If the write fails, leave the watermark in place
         # so a restarted watcher can replay the row rather than losing it.
-        if ! agmsg_sqlite "$DB" "
+        mark_error=""
+        if ! mark_error="$(agmsg_sqlite "$DB" "
           UPDATE messages
           SET read_at=strftime('%Y-%m-%dT%H:%M:%SZ','now')
           WHERE id=$id;
-        " >/dev/null 2>&1; then
+        " 2>&1)"; then
           printf 'ERROR: cannot mark message %s as read\n' "$id"
+          [ -n "$mark_error" ] && printf 'agmsg watch: read_at update failed for message %s: %s\n' "$id" "$mark_error" >&2
           exit 1
         fi
         LAST="$id"
@@ -381,9 +436,5 @@ while true; do
     fi
   fi
 
-  # Run sleep in the background and `wait` for it so signal traps fire
-  # immediately. Bash defers traps while a foreground builtin like `sleep`
-  # is blocking, which would otherwise delay shutdown by up to $INTERVAL.
-  sleep "$INTERVAL" &
-  wait $! 2>/dev/null
+  watch_poll_sleep
 done

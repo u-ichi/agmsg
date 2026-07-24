@@ -14,7 +14,10 @@ fi
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$SCRIPT_DIR/lib/storage.sh"
+source "$SCRIPT_DIR/lib/restore-boundary.sh"
 DB="$(agmsg_db_path)"
+agmsg_restore_maintenance_gate || exit 0
+BOUNDARY_SQL="$(agmsg_restore_sql_predicate id)" || exit 0
 
 if [ ! -f "$DB" ]; then
   if [ "$QUIET" = true ]; then exit 0; fi
@@ -30,7 +33,7 @@ AGENT_SQL="$(_agmsg_sqlesc "$AGENT")"
 # rows; escape newlines/tabs in body to keep one record per line
 UNREAD=$(agmsg_sqlite "$DB" "
   SELECT id || char(31) || from_agent || char(31) || replace(replace(body, char(10), '\n'), char(9), '\t') || char(31) || created_at
-  FROM messages WHERE team='$TEAM_SQL' AND to_agent='$AGENT_SQL' AND read_at IS NULL
+  FROM messages WHERE team='$TEAM_SQL' AND to_agent='$AGENT_SQL' AND read_at IS NULL AND $BOUNDARY_SQL
   ORDER BY created_at ASC;
 ")
 
@@ -71,5 +74,5 @@ fi
 # swallow messages that arrived between the SELECT and this UPDATE — they
 # would be marked read without ever having been shown.
 if [ -n "$IDS" ]; then
-  agmsg_sqlite "$DB" "UPDATE messages SET read_at=strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id IN ($IDS);" 2>/dev/null || true
+  agmsg_sqlite "$DB" "UPDATE messages SET read_at=strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id IN ($IDS) AND $BOUNDARY_SQL;" 2>/dev/null || true
 fi
