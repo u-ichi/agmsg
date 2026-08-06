@@ -243,3 +243,20 @@ line"
   [ "$status" -eq 0 ]
   [[ "$output" =~ "for quote" ]]
 }
+
+# --- send.sh: body hex encoding ---
+
+@test "send: a body with repeating 16-byte-aligned blocks is stored intact" {
+  # 何が壊れたらこの test は落ちるか: 本文が 16 byte 境界で同一内容の繰り返しを含む
+  # メッセージ (例: /home/runner/work/agent-base-repo/agent-base-repo/... のような
+  # path の重複) が送信できず相手に届かない。od の同一行省略 '*' が hex literal を
+  # 壊して INSERT ごと失敗する (agent repo CI run 31063257212 で実測した障害)。
+  # 判定基準の出所: 送信 body と DB 保存 body の往復一致 (正解データ不要の性質判定)。
+  local body="abcdefghijklmnopabcdefghijklmnop tail"
+  run bash "$SCRIPTS/send.sh" testteam alice bob "$body"
+  [ "$status" -eq 0 ]
+  local stored
+  stored=$(sqlite3 "$TEST_SKILL_DIR/db/messages.db" \
+    "SELECT body FROM messages WHERE to_agent='bob' ORDER BY id DESC LIMIT 1;")
+  [ "$stored" = "$body" ]
+}

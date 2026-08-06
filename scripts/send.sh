@@ -121,7 +121,10 @@ _agmsg_sha256() {
   fi
 }
 _agmsg_hex() {
-  LC_ALL=C od -An -tx1 | tr -d '[:space:]'
+  # -v がないと od は同一の 16-byte 行を '*' 1 文字へ省略し、body に 16-byte 境界で
+  # 揃った繰り返し (長い path の重複など) があると hex literal が壊れて INSERT ごと
+  # 失敗する。全 byte を省略なしで出す。
+  LC_ALL=C od -An -tx1 -v | tr -d '[:space:]'
 }
 
 FINGERPRINT="$({ printf '%s\0' "$TEAM" "$FROM" "$TO" "$TOPIC_ID" "$BODY"; } | _agmsg_sha256)"
